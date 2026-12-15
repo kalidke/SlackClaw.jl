@@ -60,14 +60,22 @@ mutable struct MonitorState
     dispatch_lock::ReentrantLock         # guards cursor claims (socket events vs reconcile poll)
     pending::Vector{PendingMessage}      # messages waiting for their run (queue_busy), oldest first
     archived::Dict{String,String}        # expired thread_ts -> its session id (keep_expired_sessions)
+    recent_top::Dict{String,Tuple{String,String}}  # user -> (thread_ts, ts) of their latest top-level message
+                                                   # (merge_followups_s); not saved
 end
 
-# The state without the queue and the archive (both empty)
+# The state without the queue, the archive and the follow-up record (all empty)
 MonitorState(config, last_ts, running, active_tasks, timer, threads, busy_threads, scheduled,
              listen_last_ts, channel_names, last_proactive, dispatch_lock) =
     MonitorState(config, last_ts, running, active_tasks, timer, threads, busy_threads, scheduled,
                  listen_last_ts, channel_names, last_proactive, dispatch_lock,
                  PendingMessage[], Dict{String,String}())
+
+MonitorState(config, last_ts, running, active_tasks, timer, threads, busy_threads, scheduled,
+             listen_last_ts, channel_names, last_proactive, dispatch_lock, pending, archived) =
+    MonitorState(config, last_ts, running, active_tasks, timer, threads, busy_threads, scheduled,
+                 listen_last_ts, channel_names, last_proactive, dispatch_lock, pending, archived,
+                 Dict{String,Tuple{String,String}}())
 
 """Expired sessions kept at most (`keep_expired_sessions`); the oldest threads go first."""
 const MAX_ARCHIVED_SESSIONS = 2000
@@ -1303,6 +1311,10 @@ function dispatch_command!(state::MonitorState, msg::SlackMessage;
 
     filter!(!istaskdone, state.active_tasks)
 
+    # merge_followups_s: posted right after the same person's previous top-level
+    # message, this one continues that conversation (in that thread)
+    merge_followup!(state, msg, channel_id) && return
+
     # queue_busy: a message that cannot run now waits for its thread and a slot
     # (drain_pending! adds the late-parent note then, if the thread has a session)
     if config.queue_busy && (haskey(state.busy_threads, msg.ts) ||
@@ -1413,6 +1425,67 @@ function dispatch_thread_reply!(state::MonitorState, msg::SlackMessage, session:
                     session.session_id; react_ts=msg.ts, channel_id=ch,
                     before_run = () -> slack_add_reaction(config, msg.ts, "eyes"; channel_id=ch),
                     queue = PendingMessage(session.thread_ts, msg.ts, attribute_sender(msg.text, msg.user), ch))
+end
+
+# --- Follow-up messages (merge_followups_s) ---
+
+"""
+Prepended to a top-level message that continues the same person's previous
+top-level message (`merge_followups_s`) and so runs in that message's thread.
+"""
+const FOLLOWUP_NOTE = """
+[note from the dispatcher: the user posted the message below in the channel right after the \
+message that started this thread, so it continues this conversation. Your reply goes in this \
+thread.]"""
+
+"""
+    is_followup(prev_ts, ts, window_s) -> Bool
+
+Whether `ts` came at most `window_s` seconds after `prev_ts` (Slack timestamps).
+"""
+is_followup(prev_ts::AbstractString, ts::AbstractString, window_s::Integer) =
+    window_s > 0 && 0 <= parse(Float64, ts) - parse(Float64, prev_ts) <= window_s
+
+"""
+    merge_followup!(state, msg, channel_id) -> Bool
+
+With `merge_followups_s` (and `queue_busy`): when `msg`, a top-level message,
+came within the window after the same person's previous top-level message, it
+continues that conversation: it waits in that thread while the thread has a run
+(or waiting messages), else it runs there, resuming the thread's session. The
+channel log gets a `"merge"` line (`ts` = this message, `thread_ts` = the
+thread it joined), so the run's hooks count it as part of the thread. Returns
+`true` when the message was handled so; else records it as the person's latest
+top-level message and returns `false` (it starts its own thread). A chain of
+quick messages all join the first one's thread: the window runs from the last.
+"""
+function merge_followup!(state::MonitorState, msg::SlackMessage, channel_id::AbstractString)
+    config = state.config
+    (config.merge_followups_s > 0 && config.queue_busy && !isempty(msg.user)) || return false
+    prev = get(state.recent_top, msg.user, nothing)
+    th = prev === nothing ? "" : prev[1]
+    joinable = prev !== nothing && th != msg.ts && is_followup(prev[2], msg.ts, config.merge_followups_s) &&
+               (haskey(state.busy_threads, th) || any(p -> p.thread_ts == th, state.pending) ||
+                haskey(state.threads, th))
+    if !joinable
+        state.recent_top[msg.user] = (msg.ts, msg.ts)
+        return false
+    end
+    state.recent_top[msg.user] = (th, msg.ts)
+    append_channel_log_line(config, Dict{String,Any}("kind" => "merge", "ts" => msg.ts, "thread_ts" => th,
+                                                     "user" => msg.user, "channel" => channel_id))
+    @info "SlackClaw: follow-up joins the thread of the previous message" ts=msg.ts thread_ts=th
+    p = PendingMessage(th, msg.ts, FOLLOWUP_NOTE * "\n" * attribute_sender(msg.text, msg.user), channel_id)
+    if haskey(state.busy_threads, th) || any(q -> q.thread_ts == th, state.pending)
+        enqueue_pending!(state, p)
+    else
+        tracked = get(state.threads, th, nothing)
+        sid = tracked === nothing ? "" : tracked.session_id
+        run_agent_loop!(state, th, p.prompt, sid; react_ts=msg.ts, channel_id=String(channel_id),
+                        before_run = () -> slack_add_reaction(config, msg.ts, "eyes"; channel_id),
+                        queue = p)
+    end
+    return true
 end
 
 # --- Waiting messages (queue_busy) ---

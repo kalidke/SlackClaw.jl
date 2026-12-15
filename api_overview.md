@@ -107,6 +107,7 @@ All settings for a monitor. Keyword constructor; the token/channel fields defaul
 - `event_log::String = ""` — channel log file in `repo_dir`: one JSON line per message event of the primary channel (`channel_log_record`: kind post/edit/delete, ts, thread_ts, user, bot_id, subtype, text, channel, logged_at)
 - `queue_busy::Bool = false` — a turned-away user message waits in `state.pending` (`PendingMessage`, saved) and runs when its thread and a slot are free (`drain_pending!`); each run gets `SLACKCLAW_HANDLED` (`run_handled_path`), where it lists the ts of waiting messages it answered
 - `keep_expired_sessions::Bool = false` — expiry keeps the session id in `state.archived` (at most 2000); `claim_thread_revive!` resumes it
+- `merge_followups_s::Int = 0` — with `queue_busy`: a top-level message within this many seconds of the same person's previous top-level message joins that thread (`merge_followup!`: waits for its run or resumes its session, `FOLLOWUP_NOTE`, a `"merge"` line in `event_log`)
 
 Default `system_prompt` (one line):
 

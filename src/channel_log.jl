@@ -10,6 +10,9 @@ A line is `{"kind", "ts", "thread_ts", "user", "bot_id", "subtype", "text",
   [`message_text`](@ref) (caption, then one line per attached file).
 - `"edit"`: the message `ts` now reads `text`.
 - `"delete"`: the message `ts` was deleted; a reader drops it.
+- `"merge"`: the top-level message `ts` joined the thread `thread_ts` (a
+  follow-up, `merge_followups_s`); a reader counts it in that thread. Written
+  by the dispatcher, not from a Slack event.
 
 `thread_ts` is `""` for a top-level message. The socket is the only writer, so
 a message posted while the socket was down (between a disconnect and the
@@ -61,6 +64,28 @@ function channel_log_record(event::AbstractDict)
 end
 
 """
+    append_channel_log_line(config, rec)
+
+Append one record to the channel log (`config.event_log`), stamped `logged_at`;
+nothing when the log is off. Also used for SlackClaw's own `"merge"` lines (a
+top-level message that joined an earlier thread, `merge_followups_s`). A failed
+write is logged, never thrown.
+"""
+function append_channel_log_line(config::SlackClawConfig, rec::AbstractDict)
+    isempty(config.event_log) && return nothing
+    rec["logged_at"] = time()
+    try
+        open(joinpath(config.repo_dir, config.event_log), "a") do io
+            # One write per line, so a reader never sees half a record
+            write(io, JSON.json(rec) * "\n")
+        end
+    catch e
+        @error "SlackClaw: channel log write failed" exception=(e, catch_backtrace())
+    end
+    return nothing
+end
+
+"""
     append_channel_log(config, event)
 
 Append the event's [`channel_log_record`](@ref) to `config.event_log` (in
@@ -72,14 +97,5 @@ function append_channel_log(config::SlackClawConfig, event::AbstractDict)
     get(event, "channel", "") == config.slack_channel_id || return nothing
     r = channel_log_record(event)
     r === nothing && return nothing
-    r["logged_at"] = time()
-    try
-        open(joinpath(config.repo_dir, config.event_log), "a") do io
-            # One write per line, so a reader never sees half a record
-            write(io, JSON.json(r) * "\n")
-        end
-    catch e
-        @error "SlackClaw: channel log write failed" exception=(e, catch_backtrace())
-    end
-    return nothing
+    return append_channel_log_line(config, r)
 end

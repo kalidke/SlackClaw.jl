@@ -68,4 +68,8 @@ Base.@kwdef mutable struct SlackClawConfig
                                         # (SLACKCLAW_HANDLED) where it lists the ts of waiting messages it answered.
     keep_expired_sessions::Bool = false # an expired thread keeps its Claude session id (state.archived): a reply
                                         # that revives it resumes that conversation instead of starting fresh
+    merge_followups_s::Int = 0          # with queue_busy: a top-level message posted within this many seconds of
+                                        # the same person's previous top-level message continues that one's thread
+                                        # (waits for its run, or resumes its session) instead of starting a new
+                                        # one; logged as a "merge" line in event_log. 0 = off
 end
