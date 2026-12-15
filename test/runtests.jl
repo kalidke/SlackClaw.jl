@@ -2139,11 +2139,13 @@ end
 
 # From here on run_claude is a stub too.
 claude_throws = Ref(false)  # the stub throws, as if run_claude itself failed
+claude_hook = Ref{Any}(nothing)  # run inside the stub (prompt, session_id, handled_path), e.g. to block
 Core.eval(SlackClaw, quote
     function run_claude(prompt::String, config::SlackClawConfig;
                         session_id::String="", thread_ts::String="", channel_id::String="",
-                        status_path::String="")
+                        status_path::String="", handled_path::String="")
         push!($prompts, prompt)
+        $claude_hook[] === nothing || $claude_hook[](prompt, session_id, handled_path)
         $claude_throws[] && error("simulated failure inside run_claude")
         return ClaudeResult(true, $claude_reply[], 1, 0.0, "sess-skip")
     end
@@ -2442,6 +2444,236 @@ end
     @test occursin("general", top_posted[1])
     @test posted == ["That upgrade affects our deploy scripts — details follow."]
     claude_reply[] = "[SKIP]"
+end
+
+# --- Channel log, waiting messages, kept sessions ---
+
+@testset "channel_log_record" begin
+    rec = SlackClaw.channel_log_record
+    p = rec(Dict("type" => "message", "channel" => "C0", "ts" => "1700001000.000100",
+                 "user" => "U9", "text" => "turn on the lights"))
+    @test p["kind"] == "post" && p["ts"] == "1700001000.000100" && p["thread_ts"] == ""
+    @test p["user"] == "U9" && p["text"] == "turn on the lights" && p["channel"] == "C0"
+    # A reply names its thread; a parent carrying its own ts as thread_ts is top-level
+    r = rec(Dict("type" => "message", "channel" => "C0", "ts" => "1700001001.000100",
+                 "thread_ts" => "1700001000.000100", "user" => "U9", "text" => "and the fan"))
+    @test r["thread_ts"] == "1700001000.000100"
+    @test rec(Dict("type" => "message", "channel" => "C0", "ts" => "1700001000.000100",
+                   "thread_ts" => "1700001000.000100", "text" => "x"))["thread_ts"] == ""
+    # The bot's own posts are logged too, with their bot_id
+    b = rec(Dict("type" => "message", "subtype" => "bot_message", "channel" => "C0",
+                 "ts" => "1700001002.000100", "bot_id" => "B1", "text" => "Done."))
+    @test b["kind"] == "post" && b["bot_id"] == "B1"
+    # Files: the same text a dispatch gets
+    f = rec(Dict("type" => "message", "subtype" => "file_share", "channel" => "C0",
+                 "ts" => "1700001003.000100", "user" => "U9", "text" => "",
+                 "files" => [Dict("name" => "plan.pdf")]))
+    @test occursin("plan.pdf", f["text"])
+    # An edit that changed the text; one that did not (unfurl, reply count) is not logged
+    e = rec(Dict("type" => "message", "subtype" => "message_changed", "channel" => "C0",
+                 "message" => Dict("ts" => "1700001000.000100", "user" => "U9", "text" => "lights at 50%"),
+                 "previous_message" => Dict("ts" => "1700001000.000100", "text" => "turn on the lights")))
+    @test e["kind"] == "edit" && e["text"] == "lights at 50%" && e["ts"] == "1700001000.000100"
+    @test rec(Dict("type" => "message", "subtype" => "message_changed", "channel" => "C0",
+                   "message" => Dict("ts" => "1.0", "text" => "same"),
+                   "previous_message" => Dict("ts" => "1.0", "text" => "same"))) === nothing
+    # A deletion names the message and its thread
+    d = rec(Dict("type" => "message", "subtype" => "message_deleted", "channel" => "C0",
+                 "deleted_ts" => "1700001001.000100",
+                 "previous_message" => Dict("ts" => "1700001001.000100",
+                                            "thread_ts" => "1700001000.000100", "text" => "and the fan")))
+    @test d["kind"] == "delete" && d["ts"] == "1700001001.000100" && d["thread_ts"] == "1700001000.000100"
+    @test d["text"] == ""
+    # Not logged: notices, other event types
+    @test rec(Dict("type" => "message", "subtype" => "channel_join", "channel" => "C0", "ts" => "1.0")) === nothing
+    @test rec(Dict("type" => "reaction_added", "channel" => "C0")) === nothing
+end
+
+@testset "append_channel_log" begin
+    dir = mktempdir()
+    ev(ch, ts) = Dict("type" => "message", "channel" => ch, "ts" => ts, "user" => "U9", "text" => "hi")
+    # Off by default: no file
+    SlackClaw.append_channel_log(SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=dir), ev("C0", "1.000001"))
+    @test isempty(readdir(dir))
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=dir, event_log=".events.jsonl")
+    SlackClaw.append_channel_log(cfg, ev("C0", "1.000001"))
+    SlackClaw.append_channel_log(cfg, ev("C9", "1.000002"))   # another channel: not logged
+    SlackClaw.append_channel_log(cfg, Dict("type" => "message", "subtype" => "channel_join",
+                                           "channel" => "C0", "ts" => "1.000003"))
+    SlackClaw.append_channel_log(cfg, ev("C0", "1.000004"))
+    lines = readlines(joinpath(dir, ".events.jsonl"))
+    @test length(lines) == 2
+    recs = [SlackClaw.JSON.parse(l) for l in lines]
+    @test [r["ts"] for r in recs] == ["1.000001", "1.000004"]
+    @test all(r -> r["logged_at"] isa Real, recs)
+end
+
+@testset "pending_prompt" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir())
+    state = mkstate(cfg)
+    T = "1700002000.000100"
+    P(ts, text) = SlackClaw.PendingMessage(T, ts, "[from <@U9>]\n\n" * text, "C0")
+    # A new top-level message: fresh, no note
+    prompt, sid = SlackClaw.pending_prompt(state, [P(T, "first")])
+    @test sid == "" && prompt == "[from <@U9>]\n\nfirst"
+    # A reply in a thread with no session: the revived-thread note
+    prompt, sid = SlackClaw.pending_prompt(state, [P("1700002001.000100", "second")])
+    @test sid == "" && startswith(prompt, SlackClaw.REVIVED_THREAD_NOTE)
+    # A tracked session is resumed; several messages run together, oldest first
+    state.threads[T] = SlackClaw.ThreadSession(T, "s-1", T, time(), "C0")
+    prompt, sid = SlackClaw.pending_prompt(state, [P("1700002001.000100", "second"), P("1700002002.000100", "third")])
+    @test sid == "s-1" && startswith(prompt, SlackClaw.QUEUED_MESSAGES_NOTE)
+    @test findfirst("second", prompt).start < findfirst("third", prompt).start
+    # The thread's own top-level message, its thread already having a session: late parent
+    prompt, _ = SlackClaw.pending_prompt(state, [P(T, "first")])
+    @test startswith(prompt, SlackClaw.LATE_PARENT_NOTE)
+    # An untracked thread with a session kept at expiry resumes it
+    delete!(state.threads, T)
+    state.archived[T] = "s-old"
+    prompt, sid = SlackClaw.pending_prompt(state, [P("1700002001.000100", "second")])
+    @test sid == "s-old" && prompt == "[from <@U9>]\n\nsecond"
+end
+
+@testset "waiting messages and kept sessions survive a restart" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir())
+    state = mkstate(cfg)
+    push!(state.pending, SlackClaw.PendingMessage("1700003000.000100", "1700003001.000100", "[from <@U9>]\n\nhi", "C0"))
+    state.archived["1700002999.000100"] = "s-kept"
+    SlackClaw.save_state!(state)
+    loaded = SlackClaw.load_state(cfg)
+    @test length(loaded) == 7
+    @test loaded[6] == state.pending
+    @test loaded[7] == Dict("1700002999.000100" => "s-kept")
+    # The five-value destructuring older callers use still works
+    threads, last_ts, _, _, _ = SlackClaw.load_state(cfg)
+    @test last_ts == state.last_ts
+end
+
+@testset "keep_expired_sessions: expiry keeps the id, a revive resumes it" begin
+    for keep in (false, true)
+        cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                              max_active_threads=1, keep_expired_sessions=keep)
+        state = mkstate(cfg)
+        old, new = "1700004000.000100", "1700004100.000100"
+        state.threads[old] = SlackClaw.ThreadSession(old, "s-old", old, time() - 100, "C0")
+        state.threads[new] = SlackClaw.ThreadSession(new, "s-new", new, time(), "C0")
+        SlackClaw.expire_threads!(state)
+        @test !haskey(state.threads, old)
+        @test haskey(state.archived, old) == keep
+        s = SlackClaw.claim_thread_revive!(state, SlackMessage("1700004200.000100", "U9", "back again", old), "C0")
+        @test s.session_id == (keep ? "s-old" : "")
+        @test !haskey(state.archived, old)  # taken back out
+        @test SlackClaw.thread_prompt(s, SlackMessage("1700004200.000100", "U9", "back again", old)) |>
+              p -> startswith(p, SlackClaw.REVIVED_THREAD_NOTE) == !keep
+    end
+end
+
+function wait_until(f; timeout=10.0)
+    t0 = time()
+    while !f()
+        time() - t0 > timeout && return false
+        sleep(0.02)
+    end
+    return true
+end
+
+@testset "queue_busy: a reply in a busy thread waits, then runs" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          queue_busy=true)
+    state = mkstate(cfg)
+    T, R = "1700005000.000100", "1700005001.000100"
+    gate = Channel{Nothing}(1)
+    claude_hook[] = (p, s, h) -> occursin("first", p) && take!(gate)
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(top_posted); empty!(reacted)
+    @test SlackClaw.run_agent_loop!(state, T, "[from <@U9>]\n\nfirst", ""; react_ts=T, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    session = SlackClaw.ThreadSession(T, "", T, time(), "C0")
+    state.threads[T] = session
+    SlackClaw.dispatch_thread_reply!(state, SlackMessage(R, "U9", "second", T), session)
+    # Not dropped, no "Still working": it waits, marked seen
+    @test [p.ts for p in state.pending] == [R]
+    @test !any(t -> occursin("Still working", t), top_posted)
+    @test "eyes" in reacted
+    put!(gate, nothing)
+    # The run ends, and the waiting reply runs in the thread's session
+    @test wait_until(() -> isempty(state.pending) && length(prompts) == 2 &&
+                           isempty(state.busy_threads) && all(istaskdone, state.active_tasks))
+    @test occursin("second", prompts[2])
+    @test !occursin(SlackClaw.REVIVED_THREAD_NOTE, prompts[2])  # the thread has a session by then
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
+end
+
+@testset "queue_busy: a waiting message the run answered does not run again" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          queue_busy=true)
+    state = mkstate(cfg)
+    T, R = "1700006000.000100", "1700006001.000100"
+    gate = Channel{Nothing}(1)
+    handled = Ref("")
+    claude_hook[] = (p, s, h) -> (handled[] = h; occursin("first", p) && take!(gate))
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(reacted)
+    @test SlackClaw.run_agent_loop!(state, T, "[from <@U9>]\n\nfirst", ""; react_ts=T, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    @test handled[] == SlackClaw.run_handled_path(cfg, "C0", T)
+    session = SlackClaw.ThreadSession(T, "", T, time(), "C0")
+    state.threads[T] = session
+    SlackClaw.dispatch_thread_reply!(state, SlackMessage(R, "U9", "second", T), session)
+    @test length(state.pending) == 1
+    # The run folds the reply in and lists it, then ends
+    write(handled[], R * "\n")
+    put!(gate, nothing)
+    @test wait_until(() -> isempty(state.busy_threads) && all(istaskdone, state.active_tasks))
+    sleep(0.2)  # a drain would have started by now
+    @test isempty(state.pending)
+    @test length(prompts) == 1
+    @test !isfile(handled[])
+    @test count(==("white_check_mark"), reacted) == 2  # the message run, and the one it answered
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
+end
+
+@testset "queue_busy: a top-level message waits for a free slot" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          queue_busy=true, max_concurrent_tasks=1)
+    state = mkstate(cfg)
+    T1, T2 = "1700007000.000100", "1700007100.000100"
+    gate = Channel{Nothing}(1)
+    claude_hook[] = (p, s, h) -> occursin("first", p) && take!(gate)
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(top_posted)
+    @test SlackClaw.run_agent_loop!(state, T1, "[from <@U9>]\n\nfirst", ""; react_ts=T1, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    SlackClaw.dispatch_command!(state, SlackMessage(T2, "U9", "another thing", ""))
+    @test [p.ts for p in state.pending] == [T2]
+    @test !any(t -> occursin("Busy", t), top_posted)
+    put!(gate, nothing)
+    @test wait_until(() -> isempty(state.pending) && length(prompts) == 2 &&
+                           all(istaskdone, state.active_tasks))
+    # A new thread: no note, a fresh session
+    @test prompts[2] == "[from <@U9>]\n\nanother thing"
+    @test haskey(state.threads, T2)
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
+end
+
+@testset "queue_busy off: a busy thread still says Still working" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir())
+    state = mkstate(cfg)
+    T, R = "1700008000.000100", "1700008001.000100"
+    gate = Channel{Nothing}(1)
+    claude_hook[] = (p, s, h) -> (@test h == ""; occursin("first", p) && take!(gate))
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(top_posted)
+    @test SlackClaw.run_agent_loop!(state, T, "[from <@U9>]\n\nfirst", ""; react_ts=T, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    session = SlackClaw.ThreadSession(T, "", T, time(), "C0")
+    state.threads[T] = session
+    SlackClaw.dispatch_thread_reply!(state, SlackMessage(R, "U9", "second", T), session)
+    @test isempty(state.pending)
+    @test any(t -> occursin("Still working", t), top_posted)
+    put!(gate, nothing)
+    @test wait_until(() -> all(istaskdone, state.active_tasks))
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
 end
 
 end

@@ -95,7 +95,7 @@ The variables [`run_claude`](@ref) sets for each run. They are never inherited
 from the monitor, even when `child_env_passthrough` names them.
 """
 const SLACKCLAW_RUN_VARS = ("SLACKCLAW_THREAD_TS", "SLACKCLAW_CHANNEL_ID", "SLACKCLAW_BOT_TOKEN",
-                            "SLACKCLAW_UPLOAD", "SLACKCLAW_STATUS")
+                            "SLACKCLAW_UPLOAD", "SLACKCLAW_STATUS", "SLACKCLAW_HANDLED")
 
 """The proxy variables: a user name or password in one counts with or without a URL scheme (`user:pass@host:port`)."""
 const PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
@@ -220,7 +220,9 @@ rewritten to `@you` ([`resolve_self_mentions`](@ref)).
 The child inherits only the allow-listed environment ([`filtered_child_env`](@ref)),
 plus `SLACKCLAW_THREAD_TS`, `SLACKCLAW_CHANNEL_ID`, `SLACKCLAW_BOT_TOKEN` and
 `SLACKCLAW_UPLOAD` for the upload helper, and `SLACKCLAW_STATUS` when
-`status_path` is given: the run's own status file ([`run_status_path`](@ref)), and
+`status_path` is given: the run's own status file ([`run_status_path`](@ref)),
+`SLACKCLAW_HANDLED` when `handled_path` is given (`queue_busy`: where the run lists
+the waiting messages it answered, [`run_handled_path`](@ref)), and
 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` unless `config.auto_memory` is set. SlackClaw's
 instructions go in `--append-system-prompt`, after Claude Code's own system prompt.
 """
@@ -228,7 +230,8 @@ function run_claude(prompt::String, config::SlackClawConfig;
                     session_id::String="",
                     thread_ts::String="",
                     channel_id::String="",
-                    status_path::String="")
+                    status_path::String="",
+                    handled_path::String="")
     prompt = resolve_self_mentions(prompt, config.bot_user_id)
     args = String[
         "claude", "-p", prompt,
@@ -283,6 +286,7 @@ function run_claude(prompt::String, config::SlackClawConfig;
     !isempty(config.slack_bot_token) && push!(filtered_env, "SLACKCLAW_BOT_TOKEN=$(config.slack_bot_token)")
     isfile(upload_bin) && push!(filtered_env, "SLACKCLAW_UPLOAD=$upload_bin")
     !isempty(status_path) && push!(filtered_env, "SLACKCLAW_STATUS=$status_path")
+    !isempty(handled_path) && push!(filtered_env, "SLACKCLAW_HANDLED=$handled_path")
     # Claude Code's built-in prompt tells a run to save memories in the repo's
     # memory folder, which later threads (and a person's own sessions in that
     # repo) load; off unless the channel turns it on. The monitor's own

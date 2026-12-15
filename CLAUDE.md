@@ -31,7 +31,7 @@ All three are required — run `SlackClaw.setup()` to provision the app and toke
 
 ## Architecture
 
-Eight source files, all included from `SlackClaw.jl`:
+Nine source files, all included from `SlackClaw.jl`:
 
 - **config.jl** — `SlackClawConfig` kwdef struct with all settings (poll interval, model, budget, timeouts, directive toggles)
 - **message_types.jl** — `SlackMessage` struct; `parse_slack_messages()` and `should_process()` filtering (skips bots, self, messages with neither text nor files); `message_text()` builds the text both socket and reconcile paths use, so one payload gives one text: the caption, then one `[attached file: …]` line per file. A Slack Connect socket event can carry only a file id, so its note can read `unnamed file`
@@ -41,6 +41,9 @@ Eight source files, all included from `SlackClaw.jl`:
 - **monitor.jl** — Core agent loop, dispatch, and reconciliation. Contains `MonitorState`, `ThreadSession`, `ScheduledTask`, persistence via `.slackclaw_state.json`. `ThreadSession` carries `channel_id` for multi-channel thread tracking. `reconcile_messages!` is the full message-fetch pass (primary history + threads + listen channels); `claim_*!` cursor gates make dispatch idempotent. `post_response` chunks long text across multiple thread messages (`chunk_text`)
 - **socket_mode.jl** — Socket Mode (push) event loop: `socket_loop!` connects via `apps.connections.open` (app-level token), acks envelopes immediately, and routes events through `classify_socket_event` into the dispatch paths. `socket_housekeeping!` fires scheduled/proactive checks and the periodic reconciliation poll
 - **setup.jl** — Setup assistant. `generate_manifest()` builds the Slack app manifest (scopes + events + Socket Mode); `verify_setup()` validates tokens, resolves/joins the channel, runs a live socket self-test, writes `slackclaw.env`; `setup()` is the interactive wizard. Groups the human-only browser steps so there's no back-and-forth
+- **channel_log.jl** — Channel log (`config.event_log`, off by default): `route_socket_event!` first calls `append_channel_log`, which writes `channel_log_record(event)` (pure: post/edit/delete; `nothing` for notices and edits that left the text as it was) as one JSON line, primary channel only. Socket path only: a message posted while the socket was down is not logged.
+
+Waiting messages (`queue_busy`, off by default; monitor.jl): where a user message would get "Still working"/"Busy" and be dropped (`run_agent_loop!`'s two turn-away branches when the caller passes `queue`, and `dispatch_command!`'s two), it goes to `state.pending` (`enqueue_pending!`: 👀, saved). `drain_pending!` (housekeeping tick, and an `@async` that waits for each run's task to finish) runs each free thread's waiting messages together; `pending_prompt` decides the session (tracked, else `state.archived`, else fresh) and the note (`QUEUED_MESSAGES_NOTE`, `REVIVED_THREAD_NOTE` unless the thread's own parent is among them, `LATE_PARENT_NOTE` for a parent whose thread has a session). Each run gets `SLACKCLAW_HANDLED` (`run_handled_path`); `finish_run!` calls `take_handled!` BEFORE releasing the busy mark (blocking file calls, no yield), so a message the run answered never starts a run; those get ✅ after. `expire_threads!` never expires a thread with a waiting message. With `keep_expired_sessions`, expiry moves the session id to `state.archived` (cap `MAX_ARCHIVED_SESSIONS`, oldest ts first) and `claim_thread_revive!` takes it back. `MonitorState` keeps its 12-argument constructor (empty queue and archive); `load_state` returns 7 values, the last two `pending` and `archived`.
 
 ### Data Flow
 

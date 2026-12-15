@@ -43,6 +43,26 @@ Notable changes to SlackClaw.jl. Format follows
   token and the Anthropic key into Slack and the log carried all of it. The
   reason is now the error and the folder only.
 
+### Added
+
+- **Channel log** (`event_log`, off by default). Every message event the socket
+  delivers for the primary channel, posts by anyone (the bot's own included),
+  edits and deletions, is appended as one JSON line to a file in `repo_dir`, so
+  a channel's tools can tell each run what was said in the other threads.
+  Messages posted while the socket was down are not in it.
+- **Waiting messages** (`queue_busy`, off by default). A message that arrives
+  while its thread has a run, or while every slot is taken, was answered "Still
+  working" or "Busy" and dropped. With `queue_busy` it waits (marked 👀, saved
+  across a restart) and runs as soon as its thread and a slot are free; a
+  thread's waiting messages run together, in one run. A run may list, in the
+  file `SLACKCLAW_HANDLED` names, the waiting messages it already answered (for
+  example from a hook that shows it new messages before it finishes); those
+  leave the queue before the thread is released and are marked ✅.
+- **Kept sessions** (`keep_expired_sessions`, off by default). An expired
+  thread keeps its Claude session id, so a reply in it later resumes the
+  conversation instead of starting fresh with the revived-thread note. Expiry
+  then only stops the thread's reconcile polling.
+
 ### Changed
 
 - **Runs keep Claude Code's own system prompt.** SlackClaw's instructions (the

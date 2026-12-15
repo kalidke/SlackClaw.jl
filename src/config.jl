@@ -58,4 +58,14 @@ Base.@kwdef mutable struct SlackClawConfig
     proactive_enabled::Bool = false                 # enable periodic proactive checks
     proactive_prompt::String = ""                   # prompt with suggestions for proactive actions
     proactive_interval_s::Int = 3600                # seconds between proactive checks (default 1h)
+    event_log::String = ""              # channel log: when set, every message event the socket delivers for the
+                                        # primary channel (posts by anyone, the bot's own included, edits,
+                                        # deletions) is appended as one JSON line to this file in repo_dir
+                                        # (channel_log_record). Runs read it to know what other threads said.
+    queue_busy::Bool = false            # a message that arrives while its thread has a run, or while every slot is
+                                        # taken, waits in state.pending (saved) and runs when both are free, instead
+                                        # of a "Still working"/"Busy" reply that drops it. Each run is told a file
+                                        # (SLACKCLAW_HANDLED) where it lists the ts of waiting messages it answered.
+    keep_expired_sessions::Bool = false # an expired thread keeps its Claude session id (state.archived): a reply
+                                        # that revives it resumes that conversation instead of starting fresh
 end

@@ -27,6 +27,20 @@ ScheduledTask(thread_ts, session_id, prompt, due_at) =
     ScheduledTask(thread_ts, session_id, prompt, due_at, false)
 
 """
+A user message waiting for its run (`queue_busy`): it arrived while its thread
+had a run, or while every slot was taken. `prompt` is the sender-attributed
+text only; the dispatcher's notes are added when it runs
+([`pending_prompt`](@ref)), since what the thread holds by then decides them.
+`thread_ts` is the message's own ts for a top-level message.
+"""
+struct PendingMessage
+    thread_ts::String
+    ts::String
+    prompt::String
+    channel_id::String
+end
+
+"""
 Runtime state of a monitor: cursors, tracked threads, scheduled tasks, and
 the active task list. Created by [`start_monitor`](@ref); persisted to
 `.slackclaw_state.json` in `repo_dir` across restarts.
@@ -44,7 +58,19 @@ mutable struct MonitorState
     channel_names::Dict{String,String}   # channel_id -> display name (cached)
     last_proactive::Float64              # time() of last proactive check
     dispatch_lock::ReentrantLock         # guards cursor claims (socket events vs reconcile poll)
+    pending::Vector{PendingMessage}      # messages waiting for their run (queue_busy), oldest first
+    archived::Dict{String,String}        # expired thread_ts -> its session id (keep_expired_sessions)
 end
+
+# The state without the queue and the archive (both empty)
+MonitorState(config, last_ts, running, active_tasks, timer, threads, busy_threads, scheduled,
+             listen_last_ts, channel_names, last_proactive, dispatch_lock) =
+    MonitorState(config, last_ts, running, active_tasks, timer, threads, busy_threads, scheduled,
+                 listen_last_ts, channel_names, last_proactive, dispatch_lock,
+                 PendingMessage[], Dict{String,String}())
+
+"""Expired sessions kept at most (`keep_expired_sessions`); the oldest threads go first."""
+const MAX_ARCHIVED_SESSIONS = 2000
 
 const SLACK_MAX_TEXT = 3900
 const MAX_RESPONSE_CHUNKS = 10
@@ -102,19 +128,27 @@ function save_state!(state::MonitorState)
         "due_at" => s.due_at,
         "deferred" => s.deferred,
     ) for s in state.scheduled]
+    pending_data = [Dict(
+        "thread_ts" => p.thread_ts,
+        "ts" => p.ts,
+        "prompt" => p.prompt,
+        "channel_id" => p.channel_id,
+    ) for p in state.pending]
     data = Dict(
         "last_ts" => state.last_ts,
         "threads" => threads_data,
         "scheduled" => scheduled_data,
         "listen_last_ts" => state.listen_last_ts,
         "last_proactive" => state.last_proactive,
+        "pending" => pending_data,
+        "archived" => state.archived,
     )
     open(path, "w") do io
         JSON.print(io, data)
     end
 end
 
-"""Load persisted state from disk. Returns (threads, last_ts, scheduled, listen_last_ts, last_proactive)."""
+"""Load persisted state from disk. Returns (threads, last_ts, scheduled, listen_last_ts, last_proactive, pending, archived)."""
 function load_state(config::SlackClawConfig)
     path = joinpath(config.repo_dir, config.state_file)
     threads = Dict{String,ThreadSession}()
@@ -122,6 +156,8 @@ function load_state(config::SlackClawConfig)
     scheduled = ScheduledTask[]
     listen_last_ts = Dict{String,String}()
     last_proactive = 0.0
+    pending = PendingMessage[]
+    archived = Dict{String,String}()
 
     # Migrate old threads-only file if it exists
     old_path = joinpath(config.repo_dir, ".slackclaw_threads.json")
@@ -135,11 +171,11 @@ function load_state(config::SlackClawConfig)
                     config.slack_channel_id)
             end
             @info "SlackClaw: migrated $(length(threads)) thread(s) from old format"
-            return threads, last_ts, scheduled, listen_last_ts, last_proactive
+            return threads, last_ts, scheduled, listen_last_ts, last_proactive, pending, archived
         catch; end
     end
 
-    isfile(path) || return threads, last_ts, scheduled, listen_last_ts, last_proactive
+    isfile(path) || return threads, last_ts, scheduled, listen_last_ts, last_proactive, pending, archived
     try
         data = JSON.parsefile(path)
         last_ts = get(data, "last_ts", "")
@@ -164,11 +200,17 @@ function load_state(config::SlackClawConfig)
         for (ch, ts) in get(data, "listen_last_ts", Dict())
             listen_last_ts[ch] = ts
         end
+        for d in get(data, "pending", [])
+            push!(pending, PendingMessage(d["thread_ts"], d["ts"], d["prompt"], d["channel_id"]))
+        end
+        for (th, sid) in get(data, "archived", Dict())
+            archived[th] = sid
+        end
         @info "SlackClaw: loaded state — $(length(threads)) thread(s), $(length(scheduled)) scheduled task(s), last_ts=$last_ts"
     catch e
         @warn "SlackClaw: failed to load state file" exception=e
     end
-    return threads, last_ts, scheduled, listen_last_ts, last_proactive
+    return threads, last_ts, scheduled, listen_last_ts, last_proactive, pending, archived
 end
 
 # --- Utilities ---
@@ -255,12 +297,15 @@ since the expired session's context is gone; the reply starts a new session in
 the same Slack thread — with `last_reply_ts = msg.ts`, so a redelivery of this
 message routes as `:thread_reply` and fails `claim_thread_reply!`. Returns the
 new session, or `nothing` when the thread is already tracked (another delivery
-won the race).
+won the race). With `keep_expired_sessions`, a thread whose session id was
+kept at expiry gets that id back (taken out of `state.archived`), so the reply
+resumes the conversation; a resume the CLI refuses runs fresh as anywhere.
 """
 function claim_thread_revive!(state::MonitorState, msg::SlackMessage, channel_id::AbstractString)
     lock(state.dispatch_lock) do
         haskey(state.threads, msg.thread_ts) && return nothing
-        session = ThreadSession(msg.thread_ts, "", msg.ts, time(), String(channel_id))
+        sid = something(pop!(state.archived, msg.thread_ts, nothing), "")
+        session = ThreadSession(msg.thread_ts, sid, msg.ts, time(), String(channel_id))
         state.threads[msg.thread_ts] = session
         return session
     end
@@ -364,7 +409,7 @@ function start_monitor(config::SlackClawConfig)
     config.bot_user_id = slack_auth_test(config)
     @info "SlackClaw: bot user ID = $(config.bot_user_id)"
 
-    threads, persisted_ts, scheduled, listen_last_ts, last_proactive = load_state(config)
+    threads, persisted_ts, scheduled, listen_last_ts, last_proactive, pending, archived = load_state(config)
     last_ts = isempty(persisted_ts) ? slack_ts_now() : persisted_ts
 
     # No run is going yet: any status file of this channel's threads is left over
@@ -389,7 +434,9 @@ function start_monitor(config::SlackClawConfig)
 
     state = MonitorState(config, last_ts, true, Task[], nothing, threads,
                          Dict{String,Float64}(), scheduled, listen_last_ts,
-                         channel_names, last_proactive, ReentrantLock())
+                         channel_names, last_proactive, ReentrantLock(),
+                         pending, archived)
+    isempty(pending) || @info "SlackClaw: $(length(pending)) waiting message(s) from before the restart"
 
     if config.announce_startup
         info_parts = ["Repo: `$(config.repo_dir)`"]
@@ -612,13 +659,21 @@ with a fresh cursor and lose the reply cursor it had.
 """
 function expire_threads!(state::MonitorState)
     dropped = 0
-    pending = Set(s.thread_ts for s in state.scheduled)
+    # A waiting message (queue_busy) is work to come too
+    pending = union(Set(s.thread_ts for s in state.scheduled), Set(p.thread_ts for p in state.pending))
     evictable(s) = !haskey(state.busy_threads, s.thread_ts) && !(s.thread_ts in pending)
+    # keep_expired_sessions: the session id outlives the tracking, so a later
+    # reply in the thread resumes it (claim_thread_revive!)
+    function drop!(s)
+        delete!(state.threads, s.thread_ts)
+        state.config.keep_expired_sessions && !isempty(s.session_id) &&
+            (state.archived[s.thread_ts] = s.session_id)
+        dropped += 1
+    end
 
     for s in idle_expired_threads(state.threads, state.config.max_thread_idle_s, time())
         evictable(s) || continue
-        delete!(state.threads, s.thread_ts)
-        dropped += 1
+        drop!(s)
     end
 
     # The cap counts evictable threads only: threads kept for work to come sit
@@ -626,8 +681,14 @@ function expire_threads!(state::MonitorState)
     cap = state.config.max_active_threads
     sorted = sort(filter(evictable, collect(values(state.threads))); by=s -> s.created)
     for s in first(sorted, Base.max(length(sorted) - cap, 0))
-        delete!(state.threads, s.thread_ts)
-        dropped += 1
+        drop!(s)
+    end
+    # Slack timestamps sort as times: the oldest threads' sessions go first
+    excess = length(state.archived) - MAX_ARCHIVED_SESSIONS
+    if excess > 0
+        for th in first(sort(collect(keys(state.archived)); by=ts -> parse(Float64, ts)), excess)
+            delete!(state.archived, th)
+        end
     end
 
     dropped == 0 && return
@@ -925,20 +986,39 @@ follow-up notice) runs inside the task before Claude starts, so it is ordered
 before anything the run posts, and its failure is logged, never fatal. When it
 returns a Slack ts (a posted notice), that ts is the reply cursor should the run
 have to track the thread again.
+
+With `queue_busy`, a user message turned away (`queue`, its
+[`PendingMessage`](@ref)) waits in `state.pending` instead of getting "Still
+working"/"Busy", and [`drain_pending!`](@ref) runs it once its thread and a slot
+are free. `also_answers` are the ts of earlier waiting messages this run answers
+together with `react_ts` (they get the same reactions). The run is told a file
+(`SLACKCLAW_HANDLED`, [`run_handled_path`](@ref)) in which it may list the ts of
+waiting messages it answered; those leave the queue when the run lets go of the
+thread, before the busy mark is released, so they never run twice.
 """
 function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
                          session_id::String; react_ts::String="",
                          channel_id::String=state.config.slack_channel_id,
-                         before_run=nothing)
+                         before_run=nothing,
+                         queue::Union{PendingMessage,Nothing}=nothing,
+                         also_answers::Vector{String}=String[])
     config = state.config
     filter!(!istaskdone, state.active_tasks)
 
     if haskey(state.busy_threads, thread_ts)
-        post_still_working(state, thread_ts, channel_id)
+        if config.queue_busy && queue !== nothing
+            enqueue_pending!(state, queue)
+        else
+            post_still_working(state, thread_ts, channel_id)
+        end
         return false
     end
     if length(state.active_tasks) >= config.max_concurrent_tasks
-        slack_post_message(config, "Busy — reply in this thread with the request to try again."; thread_ts, channel_id)
+        if config.queue_busy && queue !== nothing
+            enqueue_pending!(state, queue)
+        else
+            slack_post_message(config, "Busy — reply in this thread with the request to try again."; thread_ts, channel_id)
+        end
         return false
     end
 
@@ -976,12 +1056,23 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
         # reason, so a reply meanwhile can start a run that this run no longer
         # touches.
         released = false
+        # queue_busy: the file in which the run lists waiting messages it answered
+        handled_path = ""
+        answered_waiting = String[]
         function finish_run!()
             released && return
             released = true
+            # Before the busy mark goes, with no yield: a drain must not start a
+            # run for a message this run already answered
+            if !isempty(handled_path)
+                answered_waiting = take_handled!(state, handled_path)
+            end
             release_busy!(state, thread_ts, busy_mark)
             clear_status!()
         end
+        # The run's reactions go on every message it answers
+        react_answered(emoji) = foreach(ts -> react_quietly(config, ts, emoji; channel_id),
+                                        [react_ts; also_answers])
 
         try
             # Inside the try: nothing after the busy mark can skip its release.
@@ -989,6 +1080,13 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
             # stopped mid-run) is not this run's progress.
             status_path = run_status_path(config, channel_id, thread_ts)
             clear_status!()
+            if config.queue_busy
+                # A file left by an earlier run (the monitor stopped mid-run)
+                # names messages that run answered, not this one's
+                p = run_handled_path(config, channel_id, thread_ts)
+                isfile(p) && rm(p; force=true)
+                handled_path = p
+            end
             if before_run !== nothing
                 try
                     r = before_run()
@@ -1010,7 +1108,8 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
                         session_id=current_session,
                         thread_ts=thread_ts,
                         channel_id=channel_id,
-                        status_path=status_path)
+                        status_path=status_path,
+                        handled_path=handled_path)
                 finally
                     stop_watcher[] = true
                 end
@@ -1049,7 +1148,7 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
                     # working". A failed reaction must not cost the post, and a
                     # failed post is only logged: the run's bookkeeping is done,
                     # and a newer run may own the thread by then.
-                    react_quietly(config, react_ts, "x"; channel_id)
+                    react_answered("x")
                     finish_run!()
                     try
                         post_response(config, failure_reply(result.result_text,
@@ -1077,7 +1176,7 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
                     # Eyes-as-intent: take back the dispatch-time "seen" mark —
                     # lingering eyes would promise a reply that never comes;
                     # their removal signals "saw it, deliberately staying out"
-                    !isempty(react_ts) && slack_reactions_remove(config, react_ts, "eyes"; channel_id)
+                    foreach(ts -> slack_reactions_remove(config, ts, "eyes"; channel_id), filter(!isempty, [react_ts; also_answers]))
                 elseif !isempty(strip(clean_text))
                     post_response(config, clean_text, thread_ts; channel_id)
                 elseif directive.type == :done
@@ -1124,7 +1223,7 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
                     # No checkmark on a deliberately skipped message — it would itself be noise
                     # Best effort: the answer is posted, so a failed reaction
                     # must not turn into an error reply inviting a retry
-                    !skipped && react_quietly(config, react_ts, "white_check_mark"; channel_id)
+                    !skipped && react_answered("white_check_mark")
                     break
                 end
             end
@@ -1137,7 +1236,7 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
                     current_session = track_thread!(state, thread_ts, channel_id;
                                                     attempted=current_session, cursor=new_cursor)
                     err_msg = e isa Exception ? string(typeof(e).name.name) : "Unknown error"
-                    react_quietly(config, react_ts, "x"; channel_id)
+                    react_answered("x")
                     finish_run!()
                     slack_post_message(config,
                         failure_reply("Error: $err_msg (check server logs)",
@@ -1149,6 +1248,25 @@ function run_agent_loop!(state::MonitorState, thread_ts::String, prompt::String,
             end
         finally
             finish_run!()
+            # Waiting messages the run said it answered: marked like the one it ran for
+            for ts in answered_waiting
+                react_quietly(config, ts, "white_check_mark"; channel_id)
+            end
+            if config.queue_busy
+                # Once this task is done (its slot free), the next waiting message
+                # can run at once rather than at the next housekeeping tick
+                me = current_task()
+                @async try
+                    wait(me)
+                catch
+                finally
+                    try
+                        drain_pending!(state)
+                    catch e
+                        @error "SlackClaw: running waiting messages failed" exception=(e, catch_backtrace())
+                    end
+                end
+            end
         end
     end
 
@@ -1184,6 +1302,14 @@ function dispatch_command!(state::MonitorState, msg::SlackMessage;
     end
 
     filter!(!istaskdone, state.active_tasks)
+
+    # queue_busy: a message that cannot run now waits for its thread and a slot
+    # (drain_pending! adds the late-parent note then, if the thread has a session)
+    if config.queue_busy && (haskey(state.busy_threads, msg.ts) ||
+                             length(state.active_tasks) >= config.max_concurrent_tasks)
+        enqueue_pending!(state, PendingMessage(msg.ts, msg.ts, attribute_sender(msg.text, msg.user), channel_id))
+        return
+    end
 
     # The message's own thread already has a run: a reply in it arrived first
     # (this message reached us late, by reconciliation) and revived the thread.
@@ -1281,10 +1407,144 @@ function dispatch_thread_reply!(state::MonitorState, msg::SlackMessage, session:
     # Same eyes-as-intent contract as dispatch_command! — a [SKIP]ped thread
     # reply gets its eyes removed in the agent loop's skip branch. The reaction
     # goes on inside the run, before Claude starts. A busy thread gets "Still
-    # working" from run_agent_loop! (one run per thread).
+    # working" from run_agent_loop! (one run per thread), or with queue_busy the
+    # message waits for the thread's run to end.
     run_agent_loop!(state, session.thread_ts, thread_prompt(session, msg),
                     session.session_id; react_ts=msg.ts, channel_id=ch,
-                    before_run = () -> slack_add_reaction(config, msg.ts, "eyes"; channel_id=ch))
+                    before_run = () -> slack_add_reaction(config, msg.ts, "eyes"; channel_id=ch),
+                    queue = PendingMessage(session.thread_ts, msg.ts, attribute_sender(msg.text, msg.user), ch))
+end
+
+# --- Waiting messages (queue_busy) ---
+
+"""
+Prepended when several waiting messages of one thread run together.
+"""
+const QUEUED_MESSAGES_NOTE = """
+[note from the dispatcher: the messages below arrived in this Slack thread while it was busy, \
+oldest first. Answer them together, in one reply; the last one is the newest.]"""
+
+"""
+    run_handled_path(config, channel_id, thread_ts) -> String
+
+The file in which a run lists, one ts per line, the waiting messages it
+answered (`queue_busy`): the run's status file name plus `.handled`. Given to
+the child as `SLACKCLAW_HANDLED`.
+"""
+run_handled_path(config::SlackClawConfig, channel_id::AbstractString, thread_ts::AbstractString) =
+    run_status_path(config, channel_id, thread_ts) * ".handled"
+
+"""
+    enqueue_pending!(state, p)
+
+Put a user message in the queue (once: a redelivery of the same ts is not added
+again), mark it 👀 (seen, reply coming), and save the state, so a restart keeps
+it. A failed reaction or save is logged.
+"""
+function enqueue_pending!(state::MonitorState, p::PendingMessage)
+    any(q -> q.ts == p.ts, state.pending) && return nothing
+    push!(state.pending, p)
+    @info "SlackClaw: message waits for its thread" thread_ts=p.thread_ts ts=p.ts waiting=length(state.pending)
+    try
+        save_state!(state)
+    catch e
+        @error "SlackClaw: state save failed" exception=(e, catch_backtrace())
+    end
+    react_quietly(state.config, p.ts, "eyes"; channel_id=p.channel_id)
+    return nothing
+end
+
+"""
+    take_handled!(state, path) -> Vector{String}
+
+Read a run's handled file (`path`, one ts per line), remove it, and take the
+waiting messages it names out of the queue. Returns the ts of those that were
+waiting. No yield (blocking file calls only), so it is safe before the busy
+mark's release; a read error is logged and leaves the queue as it was.
+"""
+function take_handled!(state::MonitorState, path::AbstractString)
+    isfile(path) || return String[]
+    named = try
+        Set(strip.(filter(!isempty, strip.(readlines(path)))))
+    catch e
+        @error "SlackClaw: handled file unreadable" path exception=(e, catch_backtrace())
+        return String[]
+    end
+    try
+        rm(path; force=true)
+    catch e
+        @error "SlackClaw: handled file not removed" path exception=(e, catch_backtrace())
+    end
+    taken = [p.ts for p in state.pending if p.ts in named]
+    isempty(taken) && return String[]
+    filter!(p -> !(p.ts in named), state.pending)
+    @info "SlackClaw: run answered waiting message(s)" taken
+    try
+        save_state!(state)
+    catch e
+        @error "SlackClaw: state save failed" exception=(e, catch_backtrace())
+    end
+    return taken
+end
+
+"""
+    pending_prompt(state, items) -> (prompt, session_id)
+
+The prompt and session for running one thread's waiting messages `items`
+(oldest first), decided now from what the thread holds: its tracked session,
+else a session kept at expiry, else none. Several messages get
+[`QUEUED_MESSAGES_NOTE`](@ref). A thread with no session gets
+[`REVIVED_THREAD_NOTE`](@ref) unless its own top-level message is among the
+items (a new thread, nothing lost); a top-level message whose thread already has
+a session (replies ran first) gets [`LATE_PARENT_NOTE`](@ref).
+"""
+function pending_prompt(state::MonitorState, items::Vector{PendingMessage})
+    th = items[1].thread_ts
+    tracked = get(state.threads, th, nothing)
+    sid = tracked !== nothing ? tracked.session_id : get(state.archived, th, "")
+    has_parent = any(p -> p.ts == th, items)
+    body = length(items) == 1 ? items[1].prompt :
+           QUEUED_MESSAGES_NOTE * "\n\n" * join([p.prompt for p in items], "\n\n")
+    note = if isempty(sid)
+        has_parent ? "" : REVIVED_THREAD_NOTE * "\n"
+    else
+        has_parent ? LATE_PARENT_NOTE * "\n" : ""
+    end
+    return note * body, sid
+end
+
+"""
+    drain_pending!(state)
+
+Run waiting messages whose thread is free, while slots last, oldest thread
+first: each thread's waiting messages run together, in one run. Called by the
+housekeeping loop and when a run ends. No yield between a thread's check and its
+run's start (run_agent_loop! sets the busy mark at once).
+"""
+function drain_pending!(state::MonitorState)
+    isempty(state.pending) && return nothing
+    filter!(!istaskdone, state.active_tasks)
+    started = false
+    for th in unique(p.thread_ts for p in state.pending)
+        length(state.active_tasks) >= state.config.max_concurrent_tasks && break
+        haskey(state.busy_threads, th) && continue
+        items = filter(p -> p.thread_ts == th, state.pending)
+        prompt, sid = pending_prompt(state, items)
+        sid == get(state.archived, th, nothing) && delete!(state.archived, th)
+        last_item = items[end]
+        run_agent_loop!(state, th, prompt, sid; react_ts=last_item.ts,
+                        channel_id=last_item.channel_id,
+                        also_answers=[p.ts for p in items[1:end-1]]) || continue
+        filter!(p -> p.thread_ts != th, state.pending)
+        started = true
+    end
+    started || return nothing
+    try
+        save_state!(state)
+    catch e
+        @error "SlackClaw: state save failed" exception=(e, catch_backtrace())
+    end
+    return nothing
 end
 
 # --- Shutdown ---
