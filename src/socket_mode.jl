@@ -67,6 +67,9 @@ end
 """Route one Socket Mode message event into the regular dispatch paths."""
 function route_socket_event!(state::MonitorState, event::AbstractDict)
     config = state.config
+    # Every event of the primary channel goes to the channel log first, the
+    # ones never dispatched (bot posts, edits, deletions) included
+    append_channel_log(config, event)
     route, msg = classify_socket_event(event, config, keys(state.threads))
     route == :ignore && return nothing
 
@@ -190,6 +193,7 @@ function socket_housekeeping!(state::MonitorState)
     last_reconcile = time()
     while state.running
         try
+            drain_pending!(state)  # first: a due follow-up waits behind them
             check_scheduled!(state)
             check_proactive!(state)
             if time() - last_reconcile >= config.reconcile_interval_s

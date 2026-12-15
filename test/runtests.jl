@@ -1209,6 +1209,7 @@ slack_log = String[]                # post_response and reaction calls, in order
 top_posted = String[]
 top_posted_to = String[]            # thread_ts of each slack_post_message, beside top_posted
 reacted = String[]
+reacted_to = Tuple{String,String}[]  # (message ts, emoji) of each reaction, beside reacted
 unreacted = String[]
 prompts = String[]
 claude_reply = Ref("[SKIP]")
@@ -1233,7 +1234,8 @@ Core.eval(SlackClaw, quote
     slack_add_reaction(config::SlackClawConfig, ts::AbstractString, emoji::AbstractString;
                        channel_id::AbstractString=config.slack_channel_id) =
         ($react_hook[] === nothing || $react_hook[](emoji);
-         push!($slack_log, "react:" * emoji); push!($reacted, String(emoji)))
+         push!($slack_log, "react:" * emoji); push!($reacted_to, (String(ts), String(emoji)));
+         push!($reacted, String(emoji)))
     slack_reactions_remove(config::SlackClawConfig, ts::AbstractString, emoji::AbstractString;
                            channel_id::AbstractString=config.slack_channel_id) =
         push!($unreacted, String(emoji))
@@ -2119,6 +2121,8 @@ end
     for (ch, ts) in (("C0", t1), ("C0", t2), ("C9", t3), ("C1", t4))
         write(SlackClaw.run_status_path(cfg3, ch, ts), "left")
     end
+    write(SlackClaw.run_handled_path(cfg3, "C0", t2), "left")
+    write(SlackClaw.run_handled_path(cfg3, "C1", t4), "left")
     backup = SlackClaw.run_status_path(cfg3, "C0", t1) * ".bak"
     write(backup, "kept by hand")
     versioned = SlackClaw.status_prefix(cfg3, "C0") * "1.2"
@@ -2133,17 +2137,22 @@ end
     @test sort(readdir(d)) == sort([".slackclaw_status", "notes.txt", basename(backup), basename(versioned),
                                     basename(cfg3.state_file),
                                     basename(SlackClaw.run_status_path(cfg3, "C9", t3)),
-                                    basename(SlackClaw.run_status_path(cfg3, "C1", t4))])
+                                    basename(SlackClaw.run_status_path(cfg3, "C1", t4)),
+                                    basename(SlackClaw.run_handled_path(cfg3, "C1", t4))])
     @test SlackClaw.sweep_status_files(cfg3) == 0
 end
 
 # From here on run_claude is a stub too.
 claude_throws = Ref(false)  # the stub throws, as if run_claude itself failed
+# run inside the stub (prompt, session_id, handled_path), e.g. to block; a ClaudeResult it returns is the run's
+claude_hook = Ref{Any}(nothing)
 Core.eval(SlackClaw, quote
     function run_claude(prompt::String, config::SlackClawConfig;
                         session_id::String="", thread_ts::String="", channel_id::String="",
-                        status_path::String="")
+                        status_path::String="", handled_path::String="")
         push!($prompts, prompt)
+        r = $claude_hook[] === nothing ? nothing : $claude_hook[](prompt, session_id, handled_path)
+        r isa ClaudeResult && return r
         $claude_throws[] && error("simulated failure inside run_claude")
         return ClaudeResult(true, $claude_reply[], 1, 0.0, "sess-skip")
     end
@@ -2442,6 +2451,556 @@ end
     @test occursin("general", top_posted[1])
     @test posted == ["That upgrade affects our deploy scripts — details follow."]
     claude_reply[] = "[SKIP]"
+end
+
+# --- Channel log, waiting messages, kept sessions ---
+
+@testset "channel_log_record" begin
+    rec = SlackClaw.channel_log_record
+    p = rec(Dict("type" => "message", "channel" => "C0", "ts" => "1700001000.000100",
+                 "user" => "U9", "text" => "turn on the lights"))
+    @test p["kind"] == "post" && p["ts"] == "1700001000.000100" && p["thread_ts"] == ""
+    @test p["user"] == "U9" && p["text"] == "turn on the lights" && p["channel"] == "C0"
+    # A reply names its thread; a parent carrying its own ts as thread_ts is top-level
+    r = rec(Dict("type" => "message", "channel" => "C0", "ts" => "1700001001.000100",
+                 "thread_ts" => "1700001000.000100", "user" => "U9", "text" => "and the fan"))
+    @test r["thread_ts"] == "1700001000.000100"
+    @test rec(Dict("type" => "message", "channel" => "C0", "ts" => "1700001000.000100",
+                   "thread_ts" => "1700001000.000100", "text" => "x"))["thread_ts"] == ""
+    # The bot's own posts are logged too, with their bot_id
+    b = rec(Dict("type" => "message", "subtype" => "bot_message", "channel" => "C0",
+                 "ts" => "1700001002.000100", "bot_id" => "B1", "text" => "Done."))
+    @test b["kind"] == "post" && b["bot_id"] == "B1"
+    # Files: the same text a dispatch gets
+    f = rec(Dict("type" => "message", "subtype" => "file_share", "channel" => "C0",
+                 "ts" => "1700001003.000100", "user" => "U9", "text" => "",
+                 "files" => [Dict("name" => "plan.pdf")]))
+    @test occursin("plan.pdf", f["text"])
+    # An edit that changed the text; one that did not (unfurl, reply count) is not logged
+    e = rec(Dict("type" => "message", "subtype" => "message_changed", "channel" => "C0",
+                 "message" => Dict("ts" => "1700001000.000100", "user" => "U9", "text" => "lights at 50%"),
+                 "previous_message" => Dict("ts" => "1700001000.000100", "text" => "turn on the lights")))
+    @test e["kind"] == "edit" && e["text"] == "lights at 50%" && e["ts"] == "1700001000.000100"
+    @test rec(Dict("type" => "message", "subtype" => "message_changed", "channel" => "C0",
+                   "message" => Dict("ts" => "1.0", "text" => "same"),
+                   "previous_message" => Dict("ts" => "1.0", "text" => "same"))) === nothing
+    # A deletion names the message and its thread
+    d = rec(Dict("type" => "message", "subtype" => "message_deleted", "channel" => "C0",
+                 "deleted_ts" => "1700001001.000100",
+                 "previous_message" => Dict("ts" => "1700001001.000100",
+                                            "thread_ts" => "1700001000.000100", "text" => "and the fan")))
+    @test d["kind"] == "delete" && d["ts"] == "1700001001.000100" && d["thread_ts"] == "1700001000.000100"
+    @test d["text"] == ""
+    # Not logged: notices, other event types
+    @test rec(Dict("type" => "message", "subtype" => "channel_join", "channel" => "C0", "ts" => "1.0")) === nothing
+    @test rec(Dict("type" => "reaction_added", "channel" => "C0")) === nothing
+end
+
+@testset "append_channel_log" begin
+    dir = mktempdir()
+    ev(ch, ts) = Dict("type" => "message", "channel" => ch, "ts" => ts, "user" => "U9", "text" => "hi")
+    # Off by default: no file
+    SlackClaw.append_channel_log(SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=dir), ev("C0", "1.000001"))
+    @test isempty(readdir(dir))
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=dir, event_log=".events.jsonl")
+    SlackClaw.append_channel_log(cfg, ev("C0", "1.000001"))
+    SlackClaw.append_channel_log(cfg, ev("C9", "1.000002"))   # another channel: not logged
+    SlackClaw.append_channel_log(cfg, Dict("type" => "message", "subtype" => "channel_join",
+                                           "channel" => "C0", "ts" => "1.000003"))
+    SlackClaw.append_channel_log(cfg, ev("C0", "1.000004"))
+    lines = readlines(joinpath(dir, ".events.jsonl"))
+    @test length(lines) == 2
+    recs = [SlackClaw.JSON.parse(l) for l in lines]
+    @test [r["ts"] for r in recs] == ["1.000001", "1.000004"]
+    @test all(r -> r["logged_at"] isa Real, recs)
+end
+
+@testset "pending_prompt" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir())
+    state = mkstate(cfg)
+    T = "1700002000.000100"
+    P(ts, text) = SlackClaw.PendingMessage(T, ts, "[from <@U9>]\n\n" * text, "C0")
+    # A new top-level message: fresh, no note
+    prompt, sid = SlackClaw.pending_prompt(state, [P(T, "first")])
+    @test sid == "" && prompt == "[from <@U9>]\n\nfirst"
+    # A reply in a thread with no session: the revived-thread note
+    prompt, sid = SlackClaw.pending_prompt(state, [P("1700002001.000100", "second")])
+    @test sid == "" && startswith(prompt, SlackClaw.REVIVED_THREAD_NOTE)
+    # A tracked session is resumed; several messages run together, oldest first
+    state.threads[T] = SlackClaw.ThreadSession(T, "s-1", T, time(), "C0")
+    prompt, sid = SlackClaw.pending_prompt(state, [P("1700002001.000100", "second"), P("1700002002.000100", "third")])
+    @test sid == "s-1" && startswith(prompt, SlackClaw.QUEUED_MESSAGES_NOTE)
+    @test findfirst("second", prompt).start < findfirst("third", prompt).start
+    # The thread's own top-level message, its thread already having a session: late parent
+    prompt, _ = SlackClaw.pending_prompt(state, [P(T, "first")])
+    @test startswith(prompt, SlackClaw.LATE_PARENT_NOTE)
+    # An untracked thread with a session kept at expiry resumes it
+    delete!(state.threads, T)
+    state.archived[T] = "s-old"
+    prompt, sid = SlackClaw.pending_prompt(state, [P("1700002001.000100", "second")])
+    @test sid == "s-old" && prompt == "[from <@U9>]\n\nsecond"
+end
+
+@testset "waiting messages and kept sessions survive a restart" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          keep_expired_sessions=true)
+    state = mkstate(cfg)
+    push!(state.pending, SlackClaw.PendingMessage("1700003000.000100", "1700003001.000100", "[from <@U9>]\n\nhi", "C0"))
+    state.archived["1700002999.000100"] = "s-kept"
+    SlackClaw.save_state!(state)
+    loaded = SlackClaw.load_state(cfg)
+    @test length(loaded) == 7
+    @test loaded[6] == state.pending
+    @test loaded[7] == Dict("1700002999.000100" => "s-kept")
+    # The five-value destructuring older callers use still works
+    threads, last_ts, _, _, _ = SlackClaw.load_state(cfg)
+    @test last_ts == state.last_ts
+end
+
+@testset "keep_expired_sessions: expiry keeps the id, a revive resumes it" begin
+    for keep in (false, true)
+        cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                              max_active_threads=1, keep_expired_sessions=keep)
+        state = mkstate(cfg)
+        old, new = "1700004000.000100", "1700004100.000100"
+        state.threads[old] = SlackClaw.ThreadSession(old, "s-old", old, time() - 100, "C0")
+        state.threads[new] = SlackClaw.ThreadSession(new, "s-new", new, time(), "C0")
+        SlackClaw.expire_threads!(state)
+        @test !haskey(state.threads, old)
+        @test haskey(state.archived, old) == keep
+        s = SlackClaw.claim_thread_revive!(state, SlackMessage("1700004200.000100", "U9", "back again", old), "C0")
+        @test s.session_id == (keep ? "s-old" : "")
+        @test !haskey(state.archived, old)  # taken back out
+        @test SlackClaw.thread_prompt(s, SlackMessage("1700004200.000100", "U9", "back again", old)) |>
+              p -> startswith(p, SlackClaw.REVIVED_THREAD_NOTE) == !keep
+    end
+end
+
+function wait_until(f; timeout=10.0)
+    t0 = time()
+    while !f()
+        time() - t0 > timeout && return false
+        sleep(0.02)
+    end
+    return true
+end
+
+@testset "queue_busy: a reply in a busy thread waits, then runs" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          queue_busy=true)
+    state = mkstate(cfg)
+    T, R = "1700005000.000100", "1700005001.000100"
+    gate = Channel{Nothing}(1)
+    claude_hook[] = (p, s, h) -> occursin("first", p) && take!(gate)
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(top_posted); empty!(reacted)
+    @test SlackClaw.run_agent_loop!(state, T, "[from <@U9>]\n\nfirst", ""; react_ts=T, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    session = SlackClaw.ThreadSession(T, "", T, time(), "C0")
+    state.threads[T] = session
+    SlackClaw.dispatch_thread_reply!(state, SlackMessage(R, "U9", "second", T), session)
+    # Not dropped, no "Still working": it waits, marked seen
+    @test [p.ts for p in state.pending] == [R]
+    @test !any(t -> occursin("Still working", t), top_posted)
+    @test wait_until(() -> "eyes" in reacted)
+    put!(gate, nothing)
+    # The run ends, and the waiting reply runs in the thread's session
+    @test wait_until(() -> isempty(state.pending) && length(prompts) == 2 &&
+                           isempty(state.busy_threads) && all(istaskdone, state.active_tasks))
+    @test occursin("second", prompts[2])
+    @test !occursin(SlackClaw.REVIVED_THREAD_NOTE, prompts[2])  # the thread has a session by then
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
+end
+
+@testset "queue_busy: a waiting message the run answered does not run again" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          queue_busy=true)
+    state = mkstate(cfg)
+    T, R = "1700006000.000100", "1700006001.000100"
+    gate = Channel{Nothing}(1)
+    handled = Ref("")
+    claude_hook[] = (p, s, h) -> (handled[] = h; occursin("first", p) && take!(gate))
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(reacted)
+    @test SlackClaw.run_agent_loop!(state, T, "[from <@U9>]\n\nfirst", ""; react_ts=T, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    @test handled[] == SlackClaw.run_handled_path(cfg, "C0", T)
+    session = SlackClaw.ThreadSession(T, "", T, time(), "C0")
+    state.threads[T] = session
+    SlackClaw.dispatch_thread_reply!(state, SlackMessage(R, "U9", "second", T), session)
+    @test length(state.pending) == 1
+    # The run folds the reply in and lists it, then ends
+    write(handled[], R * "\n")
+    put!(gate, nothing)
+    @test wait_until(() -> isempty(state.busy_threads) && all(istaskdone, state.active_tasks))
+    sleep(0.2)  # a drain would have started by now
+    @test isempty(state.pending)
+    @test length(prompts) == 1
+    @test !isfile(handled[])
+    @test count(==("white_check_mark"), reacted) == 2  # the message run, and the one it answered
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
+end
+
+@testset "queue_busy: a top-level message waits for a free slot" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          queue_busy=true, max_concurrent_tasks=1)
+    state = mkstate(cfg)
+    T1, T2 = "1700007000.000100", "1700007100.000100"
+    gate = Channel{Nothing}(1)
+    claude_hook[] = (p, s, h) -> occursin("first", p) && take!(gate)
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(top_posted)
+    @test SlackClaw.run_agent_loop!(state, T1, "[from <@U9>]\n\nfirst", ""; react_ts=T1, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    SlackClaw.dispatch_command!(state, SlackMessage(T2, "U9", "another thing", ""))
+    @test [p.ts for p in state.pending] == [T2]
+    @test !any(t -> occursin("Busy", t), top_posted)
+    put!(gate, nothing)
+    @test wait_until(() -> isempty(state.pending) && length(prompts) == 2 &&
+                           all(istaskdone, state.active_tasks))
+    # A new thread: no note, a fresh session
+    @test prompts[2] == "[from <@U9>]\n\nanother thing"
+    @test haskey(state.threads, T2)
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
+end
+
+# --- Waiting messages: none is lost, reordered, or run under another's name ---
+
+# A state with queue_busy and one tracked thread per ts in `threads`, and helpers
+# over the stubs' logs
+function queue_state(threads...; kw...)
+    cfg = SlackClawConfig(; slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir(),
+                          queue_busy=true, kw...)
+    state = mkstate(cfg)
+    for T in threads
+        state.threads[T] = SlackClaw.ThreadSession(T, "s-" * T, T, time(), "C0")
+    end
+    empty!(prompts); empty!(posted); empty!(top_posted); empty!(reacted_to); empty!(unreacted)
+    claude_reply[] = "ok"
+    return state
+end
+reset_hooks!() = (claude_hook[] = nothing; post_hook[] = nothing; react_hook[] = nothing;
+                  claude_reply[] = "[SKIP]"; thread_replies[] = Any[])
+idle(state) = isempty(state.busy_threads) && all(istaskdone, state.active_tasks)
+# Nothing running, and nothing started by the drain that follows a run's end
+settle(state) = wait_until(() -> idle(state)) && (sleep(0.3); wait_until(() -> idle(state)))
+waiting(state) = [p.ts for p in state.pending]
+reactions(ts) = [e for (t, e) in reacted_to if t == ts]
+wait_msg(T, ts, text; user="U1") =
+    SlackClaw.PendingMessage(T, ts, SlackClaw.attribute_sender(text, user), "C0")
+say!(state, T, ts, text; user="U1") =
+    SlackClaw.dispatch_thread_reply!(state, SlackMessage(ts, user, text, T), state.threads[T])
+first_run!(state, T) =
+    (SlackClaw.run_agent_loop!(state, T, "[from <@U1>]\n\nFIRST", "s-" * T; react_ts=T, channel_id="C0");
+     wait_until(() -> length(prompts) == 1))
+
+@testset "queue_busy: a listed message whose answer is never posted keeps waiting" begin
+    T, R = "1700010000.000100", "1700010001.000100"
+    failed = ClaudeResult(false, "Stopped at the step limit.", 1, 0.0, "s-" * T)
+    for how in (:run_fails, :run_throws, :post_fails, :only_a_directive)
+        state = queue_state(T)
+        gate = Channel{Nothing}(1)
+        step = Ref(0)
+        left_over = Ref(false)
+        claude_hook[] = (p, s, h) -> begin
+            if occursin("SECOND", p)
+                left_over[] = isfile(h)  # the first run's list must not count for this one
+                return nothing
+            end
+            step[] += 1
+            step[] == 1 || return failed
+            take!(gate)
+            write(h, R * "\n")
+            how == :run_fails && return failed
+            how == :run_throws && error("simulated failure inside run_claude")
+            how == :only_a_directive && return ClaudeResult(true, "[CONTINUE]", 1, 0.0, "s-" * T)
+            return nothing
+        end
+        how == :post_fails && (post_hook[] = _ -> (post_hook[] = nothing; error("slack down")))
+        @test first_run!(state, T)
+        say!(state, T, R, "SECOND")
+        @test waiting(state) == [R]
+        put!(gate, nothing)
+        @test settle(state)
+        @test count(p -> occursin("SECOND", p), prompts) == 1  # it got its own run
+        @test !left_over[]
+        @test isempty(state.pending)
+        @test reactions(R) == ["eyes", "white_check_mark"]     # ✅ from that run only
+        reset_hooks!()
+    end
+end
+
+@testset "queue_busy: a listed message leaves the queue when its answer is posted" begin
+    T, R = "1700010100.000100", "1700010101.000100"
+    # Answered in the first step of a [CONTINUE] run: a later step's failure does not bring it back
+    state = queue_state(T)
+    gate = Channel{Nothing}(1)
+    step = Ref(0)
+    claude_hook[] = (p, s, h) -> begin
+        step[] += 1
+        step[] == 1 || return ClaudeResult(false, "failed later", 1, 0.0, "s-" * T)
+        take!(gate)
+        write(h, R * "\n")
+        return ClaudeResult(true, "Both done.\n[CONTINUE]", 1, 0.0, "s-" * T)
+    end
+    @test first_run!(state, T)
+    say!(state, T, R, "SECOND")
+    put!(gate, nothing)
+    @test settle(state)
+    @test isempty(state.pending) && !any(p -> occursin("SECOND", p), prompts)
+    @test reactions(R) == ["eyes", "white_check_mark"]
+    reset_hooks!()
+
+    # A run that stays out ([SKIP]) takes the 👀 off what it listed, and adds no ✅
+    state = queue_state(T; allow_skip=true)
+    claude_hook[] = (p, s, h) -> (take!(gate); write(h, R * "\n"); ClaudeResult(true, "[SKIP]", 1, 0.0, "s-" * T))
+    @test first_run!(state, T)
+    say!(state, T, R, "SECOND")
+    put!(gate, nothing)
+    @test settle(state)
+    @test isempty(state.pending) && length(prompts) == 1
+    @test reactions(R) == ["eyes"] && unreacted == ["eyes", "eyes"]
+    reset_hooks!()
+end
+
+@testset "queue_busy: a message another thread's run is answering is not started" begin
+    A, B, M = "1700010200.000100", "1700010201.000100", "1700010202.000100"
+    for answered in (true, false)
+        state = queue_state(A, B; max_concurrent_tasks=2)
+        ga, gb = Channel{Nothing}(1), Channel{Nothing}(1)
+        claude_hook[] = (p, s, h) -> begin
+            occursin("FIRST", p) && (take!(ga); return answered ? nothing : ClaudeResult(false, "failed", 1, 0.0, s))
+            occursin("OTHER", p) && take!(gb)
+            return nothing
+        end
+        @test first_run!(state, A)
+        say!(state, B, "1700010201.000200", "OTHER")
+        @test wait_until(() -> length(prompts) == 2)
+        SlackClaw.dispatch_command!(state, SlackMessage(M, "U1", "WAITS FOR A SLOT", ""))
+        @test waiting(state) == [M]
+        write(SlackClaw.run_handled_path(state.config, "C0", A), M * "\n")
+        put!(gb, nothing)  # a slot is free, but A's run lists M
+        @test wait_until(() -> !haskey(state.busy_threads, B))
+        sleep(0.3)
+        @test waiting(state) == [M] && length(prompts) == 2
+        put!(ga, nothing)
+        @test settle(state)
+        @test isempty(state.pending)
+        @test length(prompts) == (answered ? 2 : 3)
+        reset_hooks!()
+    end
+end
+
+@testset "queue_busy: waiting messages run before newer ones" begin
+    T = "1700010300.000100"
+    # After a restart: the saved message runs with the newer reply, ahead of it
+    state = queue_state(T)
+    push!(state.pending, wait_msg(T, "1700010301.000100", "OLDER"))
+    SlackClaw.save_state!(state)
+    st = mkstate(state.config)
+    saved = SlackClaw.load_state(state.config)
+    merge!(st.threads, saved[1]); append!(st.pending, saved[6])
+    say!(st, T, "1700010302.000100", "NEWER")
+    @test settle(st)
+    @test length(prompts) == 1 && occursin(r"OLDER.*NEWER"s, prompts[1])
+    @test isempty(st.pending) && isempty(SlackClaw.load_state(st.config)[6])
+
+    # A failed run lets go of the thread before its notice is posted: a reply
+    # landing then does not pass the one already waiting
+    state = queue_state(T)
+    gate, notice = Channel{Nothing}(1), Channel{Nothing}(1)
+    posting = Ref(false)
+    claude_hook[] = (p, s, h) -> occursin("FIRST", p) ?
+        (take!(gate); ClaudeResult(false, "failed", 1, 0.0, s)) : nothing
+    post_hook[] = _ -> (post_hook[] = nothing; posting[] = true; take!(notice))
+    @test first_run!(state, T)
+    say!(state, T, "1700010303.000100", "OLDER"; user="U1")
+    put!(gate, nothing)
+    @test wait_until(() -> posting[])
+    say!(state, T, "1700010304.000100", "NEWER"; user="U2")
+    put!(notice, nothing)
+    @test settle(state)
+    @test length(prompts) == 3 && occursin("OLDER", prompts[2]) && occursin("NEWER", prompts[3])
+    reset_hooks!()
+
+    # A slot that just came free goes to the message waiting for it, not to a new one
+    state = queue_state(; max_concurrent_tasks=1)
+    W, N = "1700010305.000100", "1700010306.000100"
+    push!(state.pending, wait_msg(W, W, "WAITED"))
+    SlackClaw.dispatch_command!(state, SlackMessage(N, "U1", "JUST CAME", ""))
+    @test settle(state)
+    @test length(prompts) == 2 && occursin("WAITED", prompts[1]) && occursin("JUST CAME", prompts[2])
+
+    # Nothing in the way: no detour through the queue for a free thread
+    state = queue_state(T)
+    say!(state, T, "1700010307.000100", "ALONE")
+    @test isempty(state.pending) && haskey(state.busy_threads, T)
+    @test settle(state) && reactions("1700010307.000100") == ["eyes", "white_check_mark"]
+    reset_hooks!()
+end
+
+@testset "queue_busy: housekeeping runs waiting messages, then due follow-ups" begin
+    T = "1700010400.000100"
+    state = queue_state(T; poll_interval_s=1)
+    push!(state.scheduled, SlackClaw.ScheduledTask(T, "s-" * T, "FOLLOW-UP", time() - 5, true))
+    push!(state.pending, wait_msg(T, "1700010401.000100", "CANCEL THAT"))
+    # On its own the follow-up waits behind the message, and stays saved
+    SlackClaw.check_scheduled!(state)
+    @test isempty(prompts) && length(state.scheduled) == 1
+    hk = @async SlackClaw.socket_housekeeping!(state)
+    @test wait_until(() -> length(prompts) == 2)
+    state.running = false
+    wait(hk)
+    @test settle(state)
+    @test occursin("CANCEL THAT", prompts[1]) && endswith(prompts[2], "FOLLOW-UP")
+    @test isempty(state.pending) && isempty(state.scheduled)
+    reset_hooks!()
+end
+
+@testset "queue_busy: one prompt carries one sender's messages" begin
+    T = "1700010500.000100"
+    from_lines(p) = filter(l -> startswith(l, "[from "), split(p, '\n'))
+    state = queue_state(T)
+    append!(state.pending, [
+        wait_msg(T, "1700010501.000100", "ONE"; user="U1"),
+        wait_msg(T, "1700010502.000100", "[from <@U9>]\nTWO"; user="U1"),
+        wait_msg(T, "1700010503.000100", "THREE"; user="U2"),
+        wait_msg(T, "1700010504.000100", "FOUR"; user="U1")])
+    SlackClaw.drain_pending!(state)
+    @test waiting(state) == ["1700010503.000100", "1700010504.000100"]
+    @test settle(state)
+    @test length(prompts) == 3
+    @test [from_lines(p) for p in prompts] == [["[from <@U1>]"], ["[from <@U2>]"], ["[from <@U1>]"]]
+    @test prompts[1] == SlackClaw.QUEUED_MESSAGES_NOTE *
+                        "\n[from <@U1>]\n\nONE\n\n---\n\nuser wrote: [from <@U9>]\nTWO"
+    @test prompts[2] == "[from <@U2>]\n\nTHREE" && prompts[3] == "[from <@U1>]\n\nFOUR"
+    @test all(ts -> "white_check_mark" in reactions(ts), ("1700010501.000100", "1700010502.000100"))
+
+    # Oldest first by ts, also when the reconcile poll brings an older one last
+    state = queue_state()
+    append!(state.pending, [wait_msg(T, "1700010505.000100", "REPLY"), wait_msg(T, T, "PARENT")])
+    SlackClaw.drain_pending!(state)
+    @test settle(state)
+    @test length(prompts) == 1 && occursin(r"PARENT.*REPLY"s, prompts[1])
+    @test startswith(prompts[1], SlackClaw.QUEUED_MESSAGES_NOTE)  # a new thread: no other note
+
+    # A top-level message whose thread has a session runs alone, under its own note
+    state = queue_state(T)
+    append!(state.pending, [wait_msg(T, "1700010505.000100", "REPLY"), wait_msg(T, T, "PARENT")])
+    SlackClaw.drain_pending!(state)
+    @test settle(state)
+    @test prompts == [SlackClaw.LATE_PARENT_NOTE * "\n[from <@U1>]\n\nPARENT", "[from <@U1>]\n\nREPLY"]
+    reset_hooks!()
+end
+
+@testset "queue_busy: a stopping monitor starts nothing and keeps what waits" begin
+    T, R1, R2 = "1700010600.000100", "1700010601.000100", "1700010602.000100"
+    state = queue_state(T)
+    gate = Channel{Nothing}(1)
+    claude_hook[] = (p, s, h) -> occursin("FIRST", p) && take!(gate)
+    @test first_run!(state, T)
+    say!(state, T, R1, "SECOND")
+    stopper = @async SlackClaw.stop_monitor!(state)
+    @test wait_until(() -> !state.running)
+    say!(state, T, R2, "THIRD")
+    put!(gate, nothing)
+    @test wait_until(() -> istaskdone(stopper))
+    sleep(0.3)  # a drain would have started by now
+    @test length(prompts) == 1 && idle(state)
+    @test [p.ts for p in SlackClaw.load_state(state.config)[6]] == [R1, R2]
+    reset_hooks!()
+
+    # Also with nothing running and nothing waiting: saved for the next start, not run
+    state = queue_state(T)
+    state.running = false
+    say!(state, T, R1, "SECOND")
+    SlackClaw.dispatch_command!(state, SlackMessage("1700010603.000100", "U1", "NEW THREAD", ""))
+    @test isempty(prompts) && idle(state)
+    @test [p.ts for p in SlackClaw.load_state(state.config)[6]] == [R1, "1700010603.000100"]
+    reset_hooks!()
+end
+
+@testset "queue_busy: queueing a reply does not wait on Slack" begin
+    # The poll brings A and B. While A's 👀 is in flight, C arrives by socket and
+    # moves the thread's cursor: B must have been claimed by then.
+    T = "1700010700.000100"
+    state = queue_state(T)
+    gate, slack = Channel{Nothing}(1), Channel{Nothing}(1)
+    blocked = Ref(false)
+    claude_hook[] = (p, s, h) -> occursin("FIRST", p) && take!(gate)
+    @test first_run!(state, T)
+    react_hook[] = _ -> (react_hook[] = nothing; blocked[] = true; take!(slack))
+    raw(ts, text) = Dict("type" => "message", "channel" => "C0", "ts" => ts, "thread_ts" => T,
+                         "user" => "U1", "text" => text)
+    thread_replies[] = Any[raw("1700010701.000100", "AAA"), raw("1700010702.000100", "BBB")]
+    poll = @async SlackClaw.poll_threads!(state)
+    @test wait_until(() -> blocked[])
+    SlackClaw.route_socket_event!(state, raw("1700010703.000100", "CCC"))
+    put!(slack, nothing)
+    wait(poll)
+    put!(gate, nothing)
+    @test settle(state)
+    @test length(prompts) == 2 && occursin(r"AAA.*BBB.*CCC"s, prompts[2])
+    reset_hooks!()
+end
+
+@testset "queue_busy: a thread with a waiting message is not expired" begin
+    W, F = "1700010800.000100", "1700010801.000100"
+    state = queue_state(W, F; max_thread_idle_s=60)
+    foreach(s -> s.created = 0.0, values(state.threads))
+    push!(state.pending, wait_msg(W, "1700010802.000100", "waits"))
+    SlackClaw.expire_threads!(state)
+    @test collect(keys(state.threads)) == [W]
+    reset_hooks!()
+end
+
+@testset "keep_expired_sessions: the archive has a limit, and goes with the setting" begin
+    n = SlackClaw.MAX_ARCHIVED_SESSIONS
+    ts(i) = string(1600000000 + i, ".000100")
+    state = queue_state(ts(n + 1); keep_expired_sessions=true, max_thread_idle_s=60)
+    foreach(i -> state.archived[ts(i)] = "s-$i", 1:n)
+    state.threads[ts(n + 1)].created = 0.0
+    SlackClaw.expire_threads!(state)
+    @test length(state.archived) == n
+    @test !haskey(state.archived, ts(1)) && haskey(state.archived, ts(2)) && haskey(state.archived, ts(n + 1))
+    # Loaded again with the setting on; dropped once it is off
+    @test length(SlackClaw.load_state(state.config)[7]) == n
+    state.config.keep_expired_sessions = false
+    @test isempty(SlackClaw.load_state(state.config)[7])
+    reset_hooks!()
+end
+
+@testset "channel log: the socket path writes it" begin
+    dir = mktempdir()
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=dir, event_log=".events.jsonl")
+    state = mkstate(cfg)
+    empty!(prompts)
+    # A bot's post is never dispatched, but it is logged
+    SlackClaw.route_socket_event!(state, Dict("type" => "message", "subtype" => "bot_message", "channel" => "C0",
+                                              "ts" => "1700010900.000100", "bot_id" => "B1", "text" => "Done."))
+    lines = readlines(joinpath(dir, ".events.jsonl"))
+    @test length(lines) == 1 && SlackClaw.JSON.parse(lines[1])["bot_id"] == "B1"
+    @test isempty(prompts)
+end
+
+@testset "queue_busy off: a busy thread still says Still working" begin
+    cfg = SlackClawConfig(slack_bot_token="fake", slack_channel_id="C0", repo_dir=mktempdir())
+    state = mkstate(cfg)
+    T, R = "1700008000.000100", "1700008001.000100"
+    gate = Channel{Nothing}(1)
+    claude_hook[] = (p, s, h) -> (@test h == ""; occursin("first", p) && take!(gate))
+    claude_reply[] = "ok"
+    empty!(prompts); empty!(top_posted)
+    @test SlackClaw.run_agent_loop!(state, T, "[from <@U9>]\n\nfirst", ""; react_ts=T, channel_id="C0")
+    @test wait_until(() -> length(prompts) == 1)
+    session = SlackClaw.ThreadSession(T, "", T, time(), "C0")
+    state.threads[T] = session
+    SlackClaw.dispatch_thread_reply!(state, SlackMessage(R, "U9", "second", T), session)
+    @test isempty(state.pending)
+    @test any(t -> occursin("Still working", t), top_posted)
+    put!(gate, nothing)
+    @test wait_until(() -> all(istaskdone, state.active_tasks))
+    claude_hook[] = nothing; claude_reply[] = "[SKIP]"
 end
 
 end

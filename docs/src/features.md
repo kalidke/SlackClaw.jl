@@ -127,6 +127,71 @@ Frequency can be changed live by posting in the monitored channel:
 The `proactive_prompt` field can carry inline suggestions, but prefer
 `.slackclaw_proactive_tasks` so the agenda hot-reloads.
 
+## Waiting messages (`queue_busy`)
+
+By default a message that arrives while its thread has a run, or while every
+slot is taken, is answered "Still working" or "Busy" and does not run. With
+`queue_busy = true` it waits instead: SlackClaw adds 👀, saves it with the
+monitor's state (so a restart keeps it), and runs it when its thread and a slot
+are free.
+
+- **Order.** Waiting messages run before newer ones, oldest first in each
+  thread. A scheduled follow-up that comes due in a thread with waiting messages
+  fires after them.
+- **Several messages in one run.** Consecutive waiting messages from one person
+  in a thread run together, under one `[from …]` line, with a note that says so.
+  Another person's messages get a run of their own, so the first `[from …]` line
+  of a prompt stays the authority for all of it
+  (see [Sender attribution](@ref)).
+- **Stopping.** A monitor that is stopping starts no waiting message; they run
+  after the next start.
+- Editing or deleting a message while it waits does not change what runs.
+
+**Answering a waiting message early.** A run can answer a message that is still
+waiting, for example when a hook of the channel's own shows it what was posted
+meanwhile (SlackClaw does not tell a run what waits; the channel log below can).
+Such a run lists the message, so it does not run again: before it finishes, it
+appends the message's Slack timestamp to the file named by `$SLACKCLAW_HANDLED`,
+one per line.
+
+```sh
+echo "1700000000.000100" >> "$SLACKCLAW_HANDLED"
+```
+
+List only messages that the reply about to be posted answers. They leave the
+queue, marked ✅, once that reply is posted. If the run fails, or the reply
+cannot be posted, the list is discarded and they run as usual. The message may be
+in another thread: while a run lists it, SlackClaw does not start it. One that
+started before it was listed is answered twice, so list a message before working
+on its answer. The file is the run's status file name plus `.handled`, so an
+ignore pattern of `.slackclaw_status*` covers it.
+
+## Channel log (`event_log`)
+
+Set `event_log` to a file name, and every message event the socket delivers for
+the primary channel is appended to that file in `repo_dir` as one JSON line:
+posts by anyone (the bot's own included), edits and deletions. SlackClaw only
+writes the file; a channel's own tools can read it to tell a run what was said in
+other threads. Each line has `kind` (`post`, `edit` or `delete`), `ts`,
+`thread_ts` (empty for a top-level message), `user`, `bot_id`, `subtype`, `text`,
+`channel` and `logged_at`.
+
+- A message posted while the socket was down is not in the log, though
+  reconciliation still dispatches it.
+- The log is a copy of the channel's messages. A deleted message's text stays in
+  its earlier line, and the file grows without limit: rotate or trim it yourself.
+- It sits in `repo_dir`, where a run's `git add -A` would commit it: add its name
+  to the repository's `.gitignore`. Whoever can read the folder can read it.
+
+## Keeping expired sessions (`keep_expired_sessions`)
+
+A thread that expires (see [Concurrency and thread limits](@ref)) normally loses
+its Claude conversation: a later reply starts a fresh one. With
+`keep_expired_sessions = true` SlackClaw keeps the expired thread's session id,
+for the 2000 most recent threads, and a later reply resumes the conversation.
+Expiry then only stops the thread's polling. Turning the setting off drops the
+ids kept so far at the next start.
+
 ## Progress updates during long tasks
 
 Each run in a thread has its own status file, named to Claude as
@@ -193,8 +258,8 @@ with a user name or password, such as a proxy with its password (with or without
 `http://`), passes only when `child_env_passthrough` names the variable exactly.
 And the variables SlackClaw sets for each run are never inherited:
 `SLACKCLAW_THREAD_TS`, `SLACKCLAW_CHANNEL_ID`, `SLACKCLAW_BOT_TOKEN` (the
-channel's bot token, for the upload helper), `SLACKCLAW_UPLOAD`, and
-`SLACKCLAW_STATUS` for a run in a thread. Other `SLACKCLAW_*` names, such as the
+channel's bot token, for the upload helper), `SLACKCLAW_UPLOAD`, and, for a run
+in a thread, `SLACKCLAW_STATUS` and (with `queue_busy`) `SLACKCLAW_HANDLED`. Other `SLACKCLAW_*` names, such as the
 upload helper's `SLACKCLAW_UPLOAD_COMMENT`, pass when the channel names them.
 SlackClaw logs the name (never the value) of a variable it drops for its value,
 once per process.
@@ -253,8 +318,11 @@ release must add `files:write` and reinstall.
   "busy" reply.
 - A busy thread that receives another message reports elapsed time instead of
   starting a second run.
+- With `queue_busy`, a message in either case waits and runs later instead (see
+  [Waiting messages](@ref "Waiting messages (`queue_busy`)")).
 - At most `max_active_threads` (default 3) conversation threads are tracked,
-  besides those with a run in flight or a follow-up scheduled (never retired);
+  besides those with a run in flight, a follow-up scheduled or a message waiting
+  (never retired);
   the oldest are retired first. Threads idle longer than `max_thread_idle_s`
   (default 7 days; `0` disables) are also retired — each tracked thread costs a
   `conversations.replies` call per reconciliation, so this bounds steady load.
@@ -269,7 +337,9 @@ starts a new run: by socket, or by the next reconciliation poll if the socket
 missed it.
 SlackClaw adds ❌, frees the thread, and then posts the reason, so a reply sent
 the moment the reason appears starts a run instead of "Still working". A
-failed reaction is logged and never stops the post.
+failed reaction is logged and never stops the post. This section describes
+`queue_busy = false`; with it on, a message that would get "Still working", or be
+told it was not run, waits instead and runs when the run going has ended.
 
 - When the CLI printed a session id (it does for a step-limit stop, and for
   any failure that prints its result object), the next run resumes that
@@ -317,7 +387,8 @@ after the run; one the poll or socket reads while a run is going is answered
 
 State is saved to `state_file` (`.slackclaw_state.json` in `repo_dir`): the
 primary cursor, tracked thread sessions, scheduled tasks, per-listen-channel
-cursors, and the last proactive timestamp. It is loaded on startup, so sessions
+cursors, the last proactive timestamp, waiting messages (`queue_busy`) and the
+sessions kept from expired threads (`keep_expired_sessions`). It is loaded on startup, so sessions
 and schedules survive restarts. Channels that share a `repo_dir` must each set a
 distinct `state_file`.
 ```
