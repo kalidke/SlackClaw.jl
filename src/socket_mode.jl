@@ -193,8 +193,8 @@ function socket_housekeeping!(state::MonitorState)
     last_reconcile = time()
     while state.running
         try
+            drain_pending!(state)  # first: a due follow-up waits behind them
             check_scheduled!(state)
-            drain_pending!(state)
             check_proactive!(state)
             if time() - last_reconcile >= config.reconcile_interval_s
                 last_reconcile = time()
