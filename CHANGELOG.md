@@ -62,14 +62,6 @@ Notable changes to SlackClaw.jl. Format follows
   thread keeps its Claude session id, so a reply in it later resumes the
   conversation instead of starting fresh with the revived-thread note. Expiry
   then only stops the thread's reconcile polling.
-- **Follow-up messages** (`merge_followups_s`, off by default; needs
-  `queue_busy`). People often send a request as two quick top-level posts
-  ("do research on X" … "and reply later"), and each started its own thread
-  and run, neither knowing about the other. A top-level message posted within
-  the window after the same person's previous one now continues that thread:
-  it waits for the thread's run (whose hooks can fold it in) or resumes the
-  thread's session, and the reply goes in that thread. Logged as a `"merge"`
-  line in `event_log`.
 
 ### Changed
 

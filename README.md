@@ -175,7 +175,6 @@ All options are fields on `SlackClawConfig`:
 | `event_log` | `""` | Channel log: every message event of the primary channel (posts by anyone, the bot's included, edits, deletions) appended as JSON lines to this file in `repo_dir` |
 | `queue_busy` | `false` | A message that arrives while its thread has a run, or every slot is taken, waits and runs afterwards, instead of a "Still working"/"Busy" reply that drops it |
 | `keep_expired_sessions` | `false` | An expired thread keeps its Claude session id; a later reply resumes that conversation |
-| `merge_followups_s` | `0` | With `queue_busy`: a top-level message posted this soon after the same person's previous one continues that one's thread (`0` = off) |
 
 ## How It Works
 
