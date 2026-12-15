@@ -105,8 +105,8 @@ All settings for a monitor. Keyword constructor; the token/channel fields defaul
 - `proactive_prompt::String = ""`
 - `proactive_interval_s::Int = 3600`
 - `event_log::String = ""` — channel log file in `repo_dir`: one JSON line per message event of the primary channel (`channel_log_record`: kind post/edit/delete, ts, thread_ts, user, bot_id, subtype, text, channel, logged_at)
-- `queue_busy::Bool = false` — a turned-away user message waits in `state.pending` (`PendingMessage`, saved) and runs when its thread and a slot are free (`drain_pending!`); each run gets `SLACKCLAW_HANDLED` (`run_handled_path`), where it lists the ts of waiting messages it answered
-- `keep_expired_sessions::Bool = false` — expiry keeps the session id in `state.archived` (at most 2000); `claim_thread_revive!` resumes it
+- `queue_busy::Bool = false` — a turned-away user message waits in `state.pending` (`PendingMessage`, saved) and runs when its thread and a slot are free, before newer messages (`drain_pending!`); consecutive ones from one sender run together; each run gets `SLACKCLAW_HANDLED` (`run_handled_path`), where it lists the ts of waiting messages its reply answers (they leave the queue once it is posted)
+- `keep_expired_sessions::Bool = false` — expiry keeps the session id in `state.archived` (at most 2000); `claim_thread_revive!` resumes it; dropped at the next start once the setting is off
 
 Default `system_prompt` (one line):
 
@@ -135,7 +135,7 @@ Result of one `claude` CLI invocation.
 ```julia
 mutable struct MonitorState
 ```
-An **opaque runtime handle** — obtain it from `start_monitor` and pass it to `stop_monitor!` (or `SlackClaw.socket_loop!`); do not construct it directly. Persisted to `state_file` in `repo_dir`. Its 12 fields are internal: `config`, `last_ts`, `running`, `active_tasks`, `timer`, `threads`, `busy_threads`, `scheduled`, `listen_last_ts`, `channel_names`, `last_proactive`, `dispatch_lock`.
+An **opaque runtime handle** — obtain it from `start_monitor` and pass it to `stop_monitor!` (or `SlackClaw.socket_loop!`); do not construct it directly. Persisted to `state_file` in `repo_dir`. Its 14 fields are internal: `config`, `last_ts`, `running`, `active_tasks`, `timer`, `threads`, `busy_threads`, `scheduled`, `listen_last_ts`, `channel_names`, `last_proactive`, `dispatch_lock`, `pending`, `archived`.
 
 ## Functions
 

@@ -53,15 +53,19 @@ Notable changes to SlackClaw.jl. Format follows
 - **Waiting messages** (`queue_busy`, off by default). A message that arrives
   while its thread has a run, or while every slot is taken, was answered "Still
   working" or "Busy" and dropped. With `queue_busy` it waits (marked 👀, saved
-  across a restart) and runs as soon as its thread and a slot are free; a
-  thread's waiting messages run together, in one run. A run may list, in the
-  file `SLACKCLAW_HANDLED` names, the waiting messages it already answered (for
-  example from a hook that shows it new messages before it finishes); those
-  leave the queue before the thread is released and are marked ✅.
+  across a restart) and runs when its thread and a slot are free, before newer
+  messages and before a follow-up due in its thread. Consecutive waiting
+  messages of one sender in a thread run together, under one `[from …]` line;
+  another sender's get their own run. A run may list, in the file
+  `SLACKCLAW_HANDLED` names, waiting messages its reply answers (for example
+  from a hook that shows it new messages before it finishes); those leave the
+  queue, marked ✅, once the reply is posted, and keep waiting if the run or the
+  post fails. A monitor that is stopping starts none of them.
 - **Kept sessions** (`keep_expired_sessions`, off by default). An expired
   thread keeps its Claude session id, so a reply in it later resumes the
   conversation instead of starting fresh with the revived-thread note. Expiry
-  then only stops the thread's reconcile polling.
+  then only stops the thread's reconcile polling. Turning the setting off drops
+  the kept ids at the next start.
 
 ### Changed
 
